@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Local Muscle Memory database & runtime logs
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm
+
+# Superpowers scratch / IDE
+.superpowers/
+.vscode/
+.DS_Store
+Thumbs.db
