@@ -272,6 +272,17 @@ class TestMuscleMemoryAPI(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             self.assertFalse(resp.get_json()["enabled"])
 
+    def test_frontend_static_assets_served(self):
+        with self.client.get("/") as r_index:
+            self.assertEqual(r_index.status_code, 200)
+            self.assertIn(b"Muscle Memory", r_index.data)
+
+        with self.client.get("/css/styles.css") as r_css:
+            self.assertEqual(r_css.status_code, 200)
+
+        with self.client.get("/js/app.js") as r_js:
+            self.assertEqual(r_js.status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()
