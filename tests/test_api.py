@@ -190,10 +190,20 @@ class TestMuscleMemoryAPI(unittest.TestCase):
         self.assertEqual(patch_repeat.get_json()["anatomy"][muscle]["xp"], xp_after_first)
         self.assertEqual(patch_repeat.get_json()["athlete"]["xp"], athlete_xp_first)
 
-        # Updating weight only persists weight & reps
+        # Updating weight only persists weight & reps without clobbering completed status
         updated_ex = next(e for e in patch_repeat.get_json()["exercises"] if e["id"] == ex_id)
         self.assertEqual(updated_ex["set_weights"][0], 22.5)
         self.assertEqual(updated_ex["set_reps"][0], 10)
+        self.assertTrue(updated_ex["sets_completed"][0])
+
+        # Patching completed=True on set 1 preserves weight on set 0
+        patch_set1 = self.client.patch(
+            f"/api/workout/exercise/{ex_id}",
+            json={"set_index": 1, "completed": True},
+        ).get_json()
+        ex_after = next(e for e in patch_set1["exercises"] if e["id"] == ex_id)
+        self.assertEqual(ex_after["set_weights"][0], 22.5)
+        self.assertTrue(ex_after["sets_completed"][1])
 
     def test_rest_day_and_rolling_rotation(self):
         self._onboard()
@@ -282,6 +292,107 @@ class TestMuscleMemoryAPI(unittest.TestCase):
 
         with self.client.get("/js/app.js") as r_js:
             self.assertEqual(r_js.status_code, 200)
+
+    def test_mutations_do_not_wipe_ollama_and_bad_inputs_return_400(self):
+        self._onboard()
+        water = self.client.post("/api/daily/water?date=2026-12-03", json={"delta_ml": 250}).get_json()
+        self.assertNotIn("ollama", water)
+
+        for method, url, payload in [
+            ("post", "/api/daily/steps?date=2026-12-03", {"delta": "abc"}),
+            ("post", "/api/daily/water?date=2026-12-03", {"delta_ml": ""}),
+            ("post", "/api/meals?date=2026-12-03", {"name": "Oats", "calories": "not-a-num"}),
+            ("put", "/api/splits?date=2026-12-03", {"days": [{"name": "Day 1", "exercises": []}]}),
+            ("put", "/api/profile", {"unit": "stones"}),
+        ]:
+            resp = getattr(self.client, method)(url, json=payload)
+            self.assertEqual(resp.status_code, 400, f"Expected 400 for {url} {payload}, got {resp.status_code}")
+
+    def test_rotation_does_not_double_advance_and_update_splits_no_duplicate_exercises(self):
+        self._onboard()
+        state = self.client.get("/api/state?date=2026-12-03").get_json()
+        # Complete every exercise on Day 1
+        for ex in state["exercises"]:
+            self.client.patch(f"/api/workout/exercise/{ex['id']}", json={"complete_all": True})
+        after_complete = self.client.get("/api/state?date=2026-12-03").get_json()
+        self.assertEqual(after_complete["athlete"]["rotation_index"], 1)
+
+        # Adding and completing a bonus exercise must not advance rotation_index a second time
+        bonus = self.client.post(
+            "/api/workout/exercise?date=2026-12-03",
+            json={"name": "Plank", "muscle": "core", "sets": 1, "reps": "30s"},
+        ).get_json()
+        bonus_ex = next(e for e in bonus["exercises"] if e["name"] == "Plank")
+        after_bonus = self.client.patch(
+            f"/api/workout/exercise/{bonus_ex['id']}", json={"complete_all": True}
+        ).get_json()
+        self.assertEqual(after_bonus["athlete"]["rotation_index"], 1)
+
+        # Advancing to next split day after completing Day 1 should load Day 2 (not skip to Day 3)
+        adv = self.client.post("/api/daily/advance-split?date=2026-12-03", json={}).get_json()
+        self.assertEqual(adv["active_split_day"]["day_index"], 1)
+
+        # Updating splits on a fresh unseen date must not duplicate Day 1 exercises
+        put_resp = self.client.put(
+            "/api/splits?date=2026-12-09",
+            json={
+                "days": [
+                    {
+                        "name": "Day 1 · Custom",
+                        "exercises": [{"name": "Push-Up", "muscle": "chest", "sets": 3, "reps": "10"}],
+                    }
+                ]
+            },
+        )
+        self.assertEqual(put_resp.status_code, 200)
+        self.assertEqual(len(put_resp.get_json()["exercises"]), 1)
+
+    def test_concurrent_write_succeeds_during_slow_ollama_call(self):
+        import threading
+
+        entered_ollama = threading.Event()
+        release_ollama = threading.Event()
+
+        def slow_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/api/generate"):
+                entered_ollama.set()
+                release_ollama.wait(timeout=3.0)
+                return httpx.Response(
+                    200,
+                    json={"response": json.dumps({"summary": "Keep pushing!", "tip_type": "general"})},
+                )
+            return httpx.Response(200, json={"models": [{"name": "llama3.2:3b"}]})
+
+        app_slow = create_app(
+            db_path=self.db_path,
+            ollama_client=OllamaClient(transport=httpx.MockTransport(slow_handler)),
+        )
+        c1 = app_slow.test_client()
+        c2 = app_slow.test_client()
+        c1.post(
+            "/api/onboarding",
+            json={
+                "age": 25, "height_cm": 175, "weight_kg": 75,
+                "goal": "maintain", "equipment": "dumbbells",
+                "workouts_per_week": 3, "ollama_model": "llama3.2:3b",
+                "use_ai_split": False,
+            },
+        )
+
+        reco_result = {}
+
+        def run_reco():
+            reco_result["resp"] = c1.post("/api/ai/reco?date=2026-12-03", json={})
+
+        t = threading.Thread(target=run_reco)
+        t.start()
+        self.assertTrue(entered_ollama.wait(timeout=2.0))
+        water_resp = c2.post("/api/daily/water?date=2026-12-03", json={"delta_ml": 250})
+        release_ollama.set()
+        t.join(timeout=3.0)
+
+        self.assertEqual(water_resp.status_code, 200)
+        self.assertEqual(reco_result["resp"].status_code, 200)
 
 
 if __name__ == "__main__":

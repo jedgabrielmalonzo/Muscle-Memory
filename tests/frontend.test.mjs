@@ -11,6 +11,7 @@ import {
   computeCalorieProgress,
   computeCalendarDays,
   formatWeight,
+  mergeAppState,
 } from '../frontend/js/state.js';
 
 test('getMuscleVisualClass maps statuses accurately', () => {
@@ -72,4 +73,10 @@ test('buildLinePath generates valid SVG path for series points', () => {
   const path = buildLinePath([75, 74.5, 74], 300, 100);
   assert.ok(path.startsWith('M '));
   assert.ok(path.includes(' L '));
+});
+
+test('mergeAppState preserves existing ollama status when omitted by mutations', () => {
+  const prev = { onboarded: true, ollama: { reachable: true, models: ['llama3.2:3b'] } };
+  const next = mergeAppState(prev, { onboarded: true, daily_log: { water_ml: 250 } });
+  assert.deepEqual(next.ollama, { reachable: true, models: ['llama3.2:3b'] });
 });

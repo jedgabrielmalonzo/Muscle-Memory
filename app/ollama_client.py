@@ -55,6 +55,17 @@ def normalize_muscle(name: str) -> str:
     return "core"
 
 
+def _parse_sets_value(raw: Any) -> int:
+    """Parse an integer set count from Ollama output, raising OllamaError if unusable."""
+    if raw is None or isinstance(raw, bool):
+        raise OllamaError("Ollama exercise entry had invalid 'sets' value.")
+    try:
+        val = int(round(float(raw)))
+    except (TypeError, ValueError) as exc:
+        raise OllamaError(f"Ollama exercise entry had non-numeric 'sets': {raw!r}") from exc
+    return max(1, min(6, val))
+
+
 def extract_json_object(raw_text: str) -> dict[str, Any]:
     """Parse JSON from raw LLM text, stripping markdown code fences if present."""
     cleaned = (raw_text or "").strip()
@@ -185,7 +196,7 @@ class OllamaClient:
                 if not isinstance(ex, dict) or not ex.get("name"):
                     continue
                 muscle = normalize_muscle(str(ex.get("muscle", "core")))
-                sets = max(1, min(6, int(ex.get("sets", 3))))
+                sets = _parse_sets_value(ex.get("sets", 3) if "sets" in ex else 3)
                 reps = str(ex.get("reps", "10"))[:24]
                 exercises.append(
                     {
@@ -237,7 +248,7 @@ class OllamaClient:
         return {
             "name": str(data["name"]).strip()[:80],
             "muscle": normalize_muscle(str(data.get("muscle") or muscle)),
-            "sets": max(1, min(6, int(data.get("sets", 3)))),
+            "sets": _parse_sets_value(data.get("sets", 3) if "sets" in data else 3),
             "reps": str(data.get("reps", "10-12"))[:24],
             "coach_note": str(data.get("coach_note", "")).strip()[:200],
         }

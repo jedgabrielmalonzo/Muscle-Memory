@@ -53,8 +53,11 @@ def create_app(
     @app.get("/api/state")
     def api_state():
         target_date = request.args.get("date")
+        check_ollama = request.args.get("check_ollama", "1") != "0"
         with get_connection(resolved_db) as conn:
-            return jsonify(service.get_state(conn, target_date, ollama))
+            return jsonify(
+                service.get_state(conn, target_date, ollama, check_ollama=check_ollama)
+            )
 
     @app.post("/api/onboarding")
     def api_onboarding():
@@ -145,8 +148,20 @@ def create_app(
     def api_generate_splits():
         target_date = request.args.get("date")
         with get_connection(resolved_db) as conn:
+            profile = service.get_split_generation_profile(conn)
+        if profile["ollama_model"]:
+            split_days = ollama.generate_split(
+                profile["ollama_url"], profile["ollama_model"], profile
+            )
+        else:
+            from app.fitness import build_fallback_split
+
+            split_days = build_fallback_split(
+                profile["equipment"], int(profile["workouts_per_week"])
+            )
+        with get_connection(resolved_db) as conn:
             return jsonify(
-                service.generate_and_save_split(conn, ollama, target_date)
+                service.update_splits(conn, split_days, ollama, target_date)
             )
 
     @app.post("/api/meals/estimate")
@@ -180,7 +195,25 @@ def create_app(
     def api_reco():
         target_date = request.args.get("date")
         with get_connection(resolved_db) as conn:
-            return jsonify(service.generate_smart_reco(conn, target_date, ollama))
+            prep = service.prepare_reco_context(conn, target_date, ollama)
+        profile = prep["profile"]
+        if profile["ollama_model"]:
+            reco = ollama.generate_reco(
+                profile["ollama_url"],
+                profile["ollama_model"],
+                prep["context"],
+                prep["persona"],
+            )
+        else:
+            reco = service._deterministic_fallback_reco(
+                prep["state"], prep["remaining_cal"], prep["remaining_protein"]
+            )
+        with get_connection(resolved_db) as conn:
+            return jsonify(
+                service.save_reco_result(
+                    conn, prep["day"], prep["persona"], reco, ollama
+                )
+            )
 
     @app.post("/api/ai/muscle-exercise")
     def api_muscle_exercise():
@@ -194,20 +227,22 @@ def create_app(
             if not state["onboarded"]:
                 raise service.ValidationError("Complete onboarding first.")
             prof = state["profile"]
-            suggestion = ollama.suggest_muscle_exercise(
-                prof["ollama_url"],
-                prof["ollama_model"],
-                muscle=muscle,
-                equipment=prof["equipment"],
-                persona=prof["coach_persona"],
-                existing_names=[e["name"] for e in state["exercises"]],
-            )
-            if body.get("add_to_today"):
+            existing_names = [e["name"] for e in state["exercises"]]
+        suggestion = ollama.suggest_muscle_exercise(
+            prof["ollama_url"],
+            prof["ollama_model"],
+            muscle=muscle,
+            equipment=prof["equipment"],
+            persona=prof["coach_persona"],
+            existing_names=existing_names,
+        )
+        if body.get("add_to_today"):
+            with get_connection(resolved_db) as conn:
                 new_state = service.add_exercise_to_day(
                     conn, target_date, {**suggestion, "is_bonus": True}, ollama
                 )
-                return jsonify({"suggestion": suggestion, "state": new_state})
-            return jsonify({"suggestion": suggestion})
+            return jsonify({"suggestion": suggestion, "state": new_state})
+        return jsonify({"suggestion": suggestion})
 
     @app.get("/api/history")
     def api_history():
@@ -262,7 +297,7 @@ def create_app(
     @app.get("/<path:asset_path>")
     def serve_asset(asset_path: str):
         target = (resolved_frontend / asset_path).resolve()
-        if not str(target).startswith(str(resolved_frontend.resolve())) or not target.is_file():
+        if not target.is_relative_to(resolved_frontend.resolve()) or not target.is_file():
             return send_from_directory(resolved_frontend, "index.html")
         return send_from_directory(resolved_frontend, asset_path)
 

@@ -85,3 +85,12 @@ export function escapeHtml(str) {
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
 }
+
+export function mergeAppState(prev, next) {
+  if (!next) return prev;
+  if (next.ollama) return next;
+  return {
+    ...next,
+    ollama: prev?.ollama || { reachable: false, models: [] },
+  };
+}

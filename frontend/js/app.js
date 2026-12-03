@@ -6,7 +6,7 @@ import {
   renderTopBar,
   renderWeeklySplitView,
 } from './components.js';
-import { escapeHtml } from './state.js';
+import { escapeHtml, mergeAppState } from './state.js';
 
 const ui = {
   tab: 'today',
@@ -29,6 +29,26 @@ const ui = {
 };
 
 let appState = null;
+const exerciseQueues = new Map();
+
+function applyState(nextState) {
+  appState = mergeAppState(appState, nextState);
+  render();
+}
+
+function enqueueExercisePatch(id, body) {
+  const prev = exerciseQueues.get(id) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(() =>
+      api(`/api/workout/exercise/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }),
+    );
+  exerciseQueues.set(id, next);
+  return next;
+}
 
 function localDateIso() {
   const d = new Date();
@@ -76,10 +96,23 @@ function render() {
   root.innerHTML = `${renderTopBar(appState, ui)}<main>${body}</main>`;
 }
 
+async function refreshOllamaStatus() {
+  try {
+    const ollama = await api('/api/ollama/status');
+    if (appState) {
+      appState = { ...appState, ollama };
+      render();
+    }
+  } catch {
+    // Non-blocking background check
+  }
+}
+
 async function loadState() {
   const today = localDateIso();
-  appState = await api(`/api/state?date=${today}`);
+  appState = await api(`/api/state?date=${today}&check_ollama=0`);
   render();
+  refreshOllamaStatus();
 }
 
 async function loadHistory(month) {
@@ -118,24 +151,22 @@ function bindEvents() {
           await loadHistory();
           return;
         } else if (ui.tab === 'settings') {
-          await loadStartupStatus();
+          await Promise.all([loadStartupStatus(), refreshOllamaStatus()]);
           return;
         }
         render();
       } else if (action === 'add-steps') {
         const delta = Number(btn.getAttribute('data-delta'));
-        appState = await api(`/api/daily/steps?date=${today}`, {
+        applyState(await api(`/api/daily/steps?date=${today}`, {
           method: 'POST',
           body: JSON.stringify({ delta }),
-        });
-        render();
+        }));
       } else if (action === 'add-water') {
         const delta_ml = Number(btn.getAttribute('data-delta'));
-        appState = await api(`/api/daily/water?date=${today}`, {
+        applyState(await api(`/api/daily/water?date=${today}`, {
           method: 'POST',
           body: JSON.stringify({ delta_ml }),
-        });
-        render();
+        }));
       } else if (action === 'toggle-weight-form') {
         ui.showWeightForm = !ui.showWeightForm;
         render();
@@ -150,49 +181,37 @@ function bindEvents() {
         render();
       } else if (action === 'toggle-rest') {
         const is_rest_day = btn.getAttribute('data-rest') === '1';
-        appState = await api(`/api/daily/rest?date=${today}`, {
+        applyState(await api(`/api/daily/rest?date=${today}`, {
           method: 'POST',
           body: JSON.stringify({ is_rest_day }),
-        });
-        render();
+        }));
       } else if (action === 'advance-split') {
-        appState = await api(`/api/daily/advance-split?date=${today}`, {
+        applyState(await api(`/api/daily/advance-split?date=${today}`, {
           method: 'POST',
           body: JSON.stringify({}),
-        });
+        }));
         toast(`Loaded ${appState.active_split_day?.name || 'next split day'}`);
-        render();
       } else if (action === 'toggle-set') {
         const id = Number(btn.getAttribute('data-id'));
         const set_index = Number(btn.getAttribute('data-set'));
         const completed = btn.getAttribute('data-done') === '1';
-        appState = await api(`/api/workout/exercise/${id}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ set_index, completed }),
-        });
-        render();
+        applyState(await enqueueExercisePatch(id, { set_index, completed }));
       } else if (action === 'complete-all-sets') {
         const id = Number(btn.getAttribute('data-id'));
         const complete_all = btn.getAttribute('data-done') === '1';
-        appState = await api(`/api/workout/exercise/${id}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ complete_all }),
-        });
-        render();
+        applyState(await enqueueExercisePatch(id, { complete_all }));
       } else if (action === 'delete-exercise') {
         const id = Number(btn.getAttribute('data-id'));
-        appState = await api(`/api/workout/exercise/${id}`, { method: 'DELETE' });
-        render();
+        applyState(await api(`/api/workout/exercise/${id}`, { method: 'DELETE' }));
       } else if (action === 'delete-meal') {
         const id = Number(btn.getAttribute('data-id'));
-        appState = await api(`/api/meals/${id}`, { method: 'DELETE' });
-        render();
+        applyState(await api(`/api/meals/${id}`, { method: 'DELETE' }));
       } else if (action === 'refresh-reco') {
         ui.busy.reco = true;
         render();
-        appState = await api(`/api/ai/reco?date=${today}`, { method: 'POST', body: '{}' });
+        const next = await api(`/api/ai/reco?date=${today}`, { method: 'POST', body: '{}' });
         ui.busy.reco = false;
-        render();
+        applyState(next);
       } else if (action === 'ai-muscle-exercise') {
         const muscle = btn.getAttribute('data-muscle');
         ui.busy.muscleAi = true;
@@ -202,30 +221,29 @@ function bindEvents() {
           body: JSON.stringify({ muscle, add_to_today: true }),
         });
         ui.busy.muscleAi = false;
-        appState = res.state;
+        applyState(res.state);
         toast(`Added ${res.suggestion.name}!`);
-        render();
       } else if (action === 'remove-split-ex') {
         const d = Number(btn.getAttribute('data-day'));
         const e = Number(btn.getAttribute('data-ex'));
         ui.draftSplitDays[d].exercises.splice(e, 1);
         render();
       } else if (action === 'save-split-days') {
-        appState = await api(`/api/splits?date=${today}`, {
+        const next = await api(`/api/splits?date=${today}`, {
           method: 'PUT',
           body: JSON.stringify({ days: ui.draftSplitDays }),
         });
-        ui.draftSplitDays = structuredClone(appState.split_days);
+        ui.draftSplitDays = structuredClone(next.split_days);
         toast('Weekly split saved');
-        render();
+        applyState(next);
       } else if (action === 'ai-regenerate-split') {
         ui.busy.splitAi = true;
         render();
-        appState = await api(`/api/splits/generate?date=${today}`, { method: 'POST', body: '{}' });
+        const next = await api(`/api/splits/generate?date=${today}`, { method: 'POST', body: '{}' });
         ui.busy.splitAi = false;
-        ui.draftSplitDays = structuredClone(appState.split_days);
+        ui.draftSplitDays = structuredClone(next.split_days);
         toast('Generated new split!');
-        render();
+        applyState(next);
       } else if (action === 'select-history-day') {
         const dateStr = btn.getAttribute('data-date');
         ui.historyDayDetail = await api(`/api/history/day/${dateStr}`);
@@ -256,6 +274,16 @@ function bindEvents() {
     }
   });
 
+  root.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    const muscleGroup = event.target.closest('[data-muscle]');
+    if (muscleGroup) {
+      event.preventDefault();
+      ui.selectedMuscle = muscleGroup.getAttribute('data-muscle');
+      render();
+    }
+  });
+
   root.addEventListener('change', async (event) => {
     const el = event.target;
     const action = el.getAttribute('data-action');
@@ -263,21 +291,17 @@ function bindEvents() {
     const today = appState?.date || localDateIso();
     try {
       if (action === 'change-persona') {
-        appState = await api('/api/profile', {
+        applyState(await api('/api/profile', {
           method: 'PUT',
           body: JSON.stringify({ coach_persona: el.value, date: today }),
-        });
+        }));
         toast(`Coach switched to ${el.value}`);
-        render();
       } else if (action === 'set-metric') {
         const id = Number(el.getAttribute('data-id'));
         const set_index = Number(el.getAttribute('data-set'));
         const field = el.getAttribute('data-field');
         const val = el.value === '' ? null : Number(el.value);
-        appState = await api(`/api/workout/exercise/${id}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ set_index, [field]: val }),
-        });
+        appState = mergeAppState(appState, await enqueueExercisePatch(id, { set_index, [field]: val }));
       } else if (action === 'edit-day-name') {
         const d = Number(el.getAttribute('data-day'));
         ui.draftSplitDays[d].name = el.value;
@@ -298,22 +322,21 @@ function bindEvents() {
     try {
       if (form.id === 'onboarding-form') {
         const payload = Object.fromEntries(fd.entries());
-        appState = await api(`/api/onboarding?date=${today}`, {
+        applyState(await api(`/api/onboarding?date=${today}`, {
           method: 'POST',
           body: JSON.stringify(payload),
-        });
+        }));
         toast('Muscle Memory ready!');
-        render();
       } else if (form.id === 'weight-form') {
-        appState = await api(`/api/daily/weight?date=${today}`, {
+        ui.showWeightForm = false;
+        applyState(await api(`/api/daily/weight?date=${today}`, {
           method: 'POST',
           body: JSON.stringify({ weight: Number(fd.get('weight')), unit: appState.profile.unit }),
-        });
-        ui.showWeightForm = false;
+        }));
         toast('Weight logged');
-        render();
       } else if (form.id === 'add-exercise-form') {
-        appState = await api(`/api/workout/exercise?date=${today}`, {
+        ui.showAddExercise = false;
+        applyState(await api(`/api/workout/exercise?date=${today}`, {
           method: 'POST',
           body: JSON.stringify({
             name: fd.get('name'),
@@ -321,9 +344,7 @@ function bindEvents() {
             sets: Number(fd.get('sets')),
             reps: fd.get('reps'),
           }),
-        });
-        ui.showAddExercise = false;
-        render();
+        }));
       } else if (form.id === 'ai-meal-form') {
         const text = String(fd.get('text') || '').trim();
         ui.busy.mealAi = true;
@@ -336,7 +357,9 @@ function bindEvents() {
         ui.mealDraft = { ...est, raw_input: text };
         render();
       } else if (form.id === 'confirm-meal-form') {
-        appState = await api(`/api/meals?date=${today}`, {
+        const rawInput = ui.mealDraft?.raw_input || '';
+        ui.mealDraft = null;
+        applyState(await api(`/api/meals?date=${today}`, {
           method: 'POST',
           body: JSON.stringify({
             name: fd.get('name'),
@@ -345,13 +368,12 @@ function bindEvents() {
             carbs_g: Number(fd.get('carbs_g') || 0),
             fat_g: Number(fd.get('fat_g') || 0),
             source: 'ai',
-            raw_input: ui.mealDraft?.raw_input || '',
+            raw_input: rawInput,
           }),
-        });
-        ui.mealDraft = null;
-        render();
+        }));
       } else if (form.id === 'manual-meal-form') {
-        appState = await api(`/api/meals?date=${today}`, {
+        ui.showManualMeal = false;
+        applyState(await api(`/api/meals?date=${today}`, {
           method: 'POST',
           body: JSON.stringify({
             name: fd.get('name'),
@@ -361,18 +383,15 @@ function bindEvents() {
             fat_g: Number(fd.get('fat_g') || 0),
             source: 'manual',
           }),
-        });
-        ui.showManualMeal = false;
-        render();
+        }));
       } else if (form.id === 'settings-form') {
         const payload = Object.fromEntries(fd.entries());
         payload.date = today;
-        appState = await api('/api/profile', {
+        applyState(await api('/api/profile', {
           method: 'PUT',
           body: JSON.stringify(payload),
-        });
+        }));
         toast('Settings saved');
-        render();
       } else if (form.classList.contains('add-split-ex-form')) {
         const d = Number(form.getAttribute('data-day'));
         ui.draftSplitDays[d].exercises.push({

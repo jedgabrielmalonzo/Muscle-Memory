@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS daily_logs (
     is_rest_day INTEGER NOT NULL DEFAULT 0,
     active_split_day_id INTEGER,
     workout_completed INTEGER NOT NULL DEFAULT 0,
+    rotation_advanced INTEGER NOT NULL DEFAULT 0,
     streak_qualified INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
@@ -132,10 +133,20 @@ def init_db(db_path: str | Path) -> None:
     """Create parent directory and initialize all Muscle Memory tables."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, timeout=15.0)
     try:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.executescript(SCHEMA_SQL)
+        cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(daily_logs)").fetchall()
+        }
+        if "rotation_advanced" not in cols:
+            conn.execute(
+                "ALTER TABLE daily_logs ADD COLUMN rotation_advanced INTEGER NOT NULL DEFAULT 0"
+            )
         conn.execute(
             "INSERT OR IGNORE INTO athlete_progress (id) VALUES (1)"
         )
@@ -147,8 +158,9 @@ def init_db(db_path: str | Path) -> None:
 @contextmanager
 def get_connection(db_path: str | Path) -> Iterator[sqlite3.Connection]:
     """Yield a sqlite3 connection with Row factory and automatic commit/close."""
-    conn = sqlite3.connect(Path(db_path))
+    conn = sqlite3.connect(Path(db_path), timeout=15.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000;")
     conn.execute("PRAGMA foreign_keys = ON;")
     try:
         yield conn

@@ -113,6 +113,49 @@ class TestOllamaClient(unittest.TestCase):
         self.assertEqual(reco["tip_type"], "hydration")
         self.assertIn("500ml", reco["summary"])
 
+    def test_generate_split_and_suggest_raise_ollama_error_on_non_numeric_sets(self):
+        def bad_split_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "response": json.dumps(
+                        {
+                            "days": [
+                                {
+                                    "name": "Day 1",
+                                    "exercises": [{"name": "Push-Up", "muscle": "chest", "sets": None, "reps": "10"}],
+                                }
+                            ]
+                        }
+                    )
+                },
+            )
+
+        client = OllamaClient(transport=httpx.MockTransport(bad_split_handler))
+        with self.assertRaises(OllamaError):
+            client.generate_split(
+                "http://127.0.0.1:11434",
+                "llama3.2:3b",
+                {"goal": "cut", "equipment": "bodyweight", "workouts_per_week": 3},
+            )
+
+        def bad_swap_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"response": json.dumps({"name": "Dip", "muscle": "chest", "sets": "abc", "reps": "10"})},
+            )
+
+        client2 = OllamaClient(transport=httpx.MockTransport(bad_swap_handler))
+        with self.assertRaises(OllamaError):
+            client2.suggest_muscle_exercise(
+                "http://127.0.0.1:11434",
+                "llama3.2:3b",
+                muscle="chest",
+                equipment="bodyweight",
+                persona="supportive",
+                existing_names=[],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

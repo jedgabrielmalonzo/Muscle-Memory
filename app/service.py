@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
@@ -45,6 +46,51 @@ def _validate_date(value: str | None) -> str:
         raise ValidationError(f"Invalid date '{value}', expected YYYY-MM-DD.") from exc
 
 
+def _to_int(
+    value: Any,
+    field: str,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    if value is None or isinstance(value, bool) or value == "":
+        raise ValidationError(f"'{field}' must be an integer.")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"'{field}' must be an integer.") from exc
+    if not math.isfinite(num):
+        raise ValidationError(f"'{field}' must be finite.")
+    result = int(round(num))
+    if min_value is not None and result < min_value:
+        raise ValidationError(f"'{field}' must be at least {min_value}.")
+    if max_value is not None and result > max_value:
+        raise ValidationError(f"'{field}' must be at most {max_value}.")
+    return result
+
+
+def _to_float(
+    value: Any,
+    field: str,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    if value is None or isinstance(value, bool) or value == "":
+        raise ValidationError(f"'{field}' must be a number.")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"'{field}' must be a number.") from exc
+    if not math.isfinite(num):
+        raise ValidationError(f"'{field}' must be finite.")
+    if min_value is not None and num < min_value:
+        raise ValidationError(f"'{field}' must be at least {min_value}.")
+    if max_value is not None and num > max_value:
+        raise ValidationError(f"'{field}' must be at most {max_value}.")
+    return num
+
+
 def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
@@ -71,30 +117,46 @@ def _get_split_days(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 def _replace_split_days(
     conn: sqlite3.Connection, split_days: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    conn.execute("DELETE FROM split_days")
+    if not isinstance(split_days, list) or not split_days or len(split_days) > 7:
+        raise ValidationError("Provide between 1 and 7 split days.")
+    validated: list[tuple[int, str, str, str]] = []
     for idx, day in enumerate(split_days):
+        if not isinstance(day, dict):
+            raise ValidationError(f"Split day {idx + 1} must be an object.")
+        day_name = str(day.get("name", "")).strip()[:60]
+        if not day_name:
+            raise ValidationError(f"Split day {idx + 1} requires a name.")
+        raw_exercises = day.get("exercises")
+        if not isinstance(raw_exercises, list) or not raw_exercises:
+            raise ValidationError(f"Split day '{day_name}' must have at least 1 exercise.")
         exercises = []
-        for ex in day["exercises"]:
-            muscle = normalize_muscle(ex.get("muscle", "core"))
+        for ex in raw_exercises:
+            if not isinstance(ex, dict):
+                raise ValidationError(f"Invalid exercise entry in '{day_name}'.")
+            ex_name = str(ex.get("name", "")).strip()[:80]
+            if not ex_name:
+                raise ValidationError(f"Exercise in '{day_name}' requires a name.")
+            muscle = normalize_muscle(str(ex.get("muscle", "core")))
+            sets = _to_int(ex.get("sets", 3), "sets", min_value=1, max_value=8)
+            reps = str(ex.get("reps", "10")).strip()[:24] or "10"
             exercises.append(
                 {
-                    "name": str(ex["name"]).strip()[:80],
+                    "name": ex_name,
                     "muscle": muscle,
-                    "sets": max(1, min(8, int(ex.get("sets", 3)))),
-                    "reps": str(ex.get("reps", "10"))[:24],
+                    "sets": sets,
+                    "reps": reps,
                     "notes": str(ex.get("notes", "")).strip()[:120],
                 }
             )
         muscles = sorted({ex["muscle"] for ex in exercises})
+        validated.append((idx, day_name, json.dumps(muscles), json.dumps(exercises)))
+
+    conn.execute("DELETE FROM split_days")
+    for row in validated:
         conn.execute(
             "INSERT INTO split_days (day_index, name, target_muscles_json, exercises_json) "
             "VALUES (?, ?, ?, ?)",
-            (
-                idx,
-                str(day["name"]).strip()[:60],
-                json.dumps(muscles),
-                json.dumps(exercises),
-            ),
+            row,
         )
     return _get_split_days(conn)
 
@@ -229,13 +291,16 @@ def _sync_quests_and_streak(conn: sqlite3.Connection, target_date: str) -> None:
         all(ex["sets_completed"]) for ex in exercises if ex["sets_completed"]
     )
     if not daily["is_rest_day"] and all_exercises_done and not daily["workout_completed"]:
+        should_advance = not bool(daily["rotation_advanced"])
         conn.execute(
-            "UPDATE daily_logs SET workout_completed = 1, updated_at = ? WHERE date = ?",
+            "UPDATE daily_logs SET workout_completed = 1, "
+            "rotation_advanced = 1, updated_at = ? WHERE date = ?",
             (now_iso(), target_date),
         )
-        conn.execute(
-            "UPDATE athlete_progress SET rotation_index = rotation_index + 1 WHERE id = 1"
-        )
+        if should_advance:
+            conn.execute(
+                "UPDATE athlete_progress SET rotation_index = rotation_index + 1 WHERE id = 1"
+            )
         daily = conn.execute(
             "SELECT * FROM daily_logs WHERE date = ?", (target_date,)
         ).fetchone()
@@ -432,13 +497,7 @@ def get_state(
         (d for d in split_days if d["id"] == daily_log["active_split_day_id"]),
         None,
     )
-    ollama_status = (
-        ollama_client.health_and_models(profile["ollama_url"])
-        if check_ollama
-        else {"reachable": False, "models": []}
-    )
-
-    return {
+    payload: dict[str, Any] = {
         "onboarded": True,
         "date": day,
         "profile": profile,
@@ -452,8 +511,10 @@ def get_state(
         "athlete": athlete,
         "quests": quests,
         "reco": reco,
-        "ollama": ollama_status,
     }
+    if check_ollama:
+        payload["ollama"] = ollama_client.health_and_models(profile["ollama_url"])
+    return payload
 
 
 def complete_onboarding(
@@ -461,10 +522,11 @@ def complete_onboarding(
     payload: dict[str, Any],
     ollama_client: OllamaClient,
     target_date: str | None = None,
+    pre_generated_split: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    age = max(13, min(100, int(payload.get("age", 25))))
-    height_cm = max(100.0, min(250.0, float(payload.get("height_cm", 175.0))))
-    weight_kg = max(30.0, min(300.0, float(payload.get("weight_kg", 75.0))))
+    age = _to_int(payload.get("age", 25), "age", min_value=13, max_value=100)
+    height_cm = _to_float(payload.get("height_cm", 175.0), "height_cm", min_value=100.0, max_value=250.0)
+    weight_kg = _to_float(payload.get("weight_kg", 75.0), "weight_kg", min_value=20.0, max_value=500.0)
     sex = str(payload.get("sex", "male")).lower()
     if sex not in {"male", "female"}:
         sex = "male"
@@ -477,7 +539,9 @@ def complete_onboarding(
     equipment = str(payload.get("equipment", "dumbbells")).lower()
     if equipment not in {"bodyweight", "dumbbells", "full_gym"}:
         equipment = "dumbbells"
-    workouts_per_week = max(3, min(6, int(payload.get("workouts_per_week", 4))))
+    workouts_per_week = _to_int(
+        payload.get("workouts_per_week", 4), "workouts_per_week", min_value=3, max_value=6
+    )
     persona = str(payload.get("coach_persona", "supportive")).lower()
     if persona not in COACH_PERSONAS:
         persona = "supportive"
@@ -490,12 +554,12 @@ def complete_onboarding(
         goal=goal,
         workouts_per_week=workouts_per_week,
     )
-    calorie_target = int(payload.get("calorie_target") or defaults["calorie_target"])
-    protein_target = int(payload.get("protein_target") or defaults["protein_target"])
-    carbs_target = int(payload.get("carbs_target") or defaults["carbs_target"])
-    fat_target = int(payload.get("fat_target") or defaults["fat_target"])
-    step_target = int(payload.get("step_target") or defaults["step_target"])
-    water_target_ml = int(payload.get("water_target_ml") or defaults["water_target_ml"])
+    calorie_target = _to_int(payload.get("calorie_target") or defaults["calorie_target"], "calorie_target", min_value=800, max_value=10000)
+    protein_target = _to_int(payload.get("protein_target") or defaults["protein_target"], "protein_target", min_value=20, max_value=600)
+    carbs_target = _to_int(payload.get("carbs_target") or defaults["carbs_target"], "carbs_target", min_value=0, max_value=1500)
+    fat_target = _to_int(payload.get("fat_target") or defaults["fat_target"], "fat_target", min_value=10, max_value=500)
+    step_target = _to_int(payload.get("step_target") or defaults["step_target"], "step_target", min_value=500, max_value=100000)
+    water_target_ml = _to_int(payload.get("water_target_ml") or defaults["water_target_ml"], "water_target_ml", min_value=250, max_value=15000)
     ollama_url = str(payload.get("ollama_url") or "http://127.0.0.1:11434").strip()
     ollama_model = str(payload.get("ollama_model") or "").strip()
     nickname = str(payload.get("nickname") or "").strip()[:40]
@@ -537,8 +601,8 @@ def complete_onboarding(
             (day, weight_kg, "Starting weight", ts),
         )
 
-    split_days = None
-    if ollama_model and payload.get("use_ai_split", True):
+    split_days = pre_generated_split
+    if split_days is None and ollama_model and payload.get("use_ai_split", True):
         try:
             split_days = ollama_client.generate_split(
                 ollama_url,
@@ -567,10 +631,14 @@ def update_profile(
     row = conn.execute("SELECT * FROM profile WHERE id = 1").fetchone()
     if row is None:
         raise NotFoundError("Profile not found; complete onboarding first.")
-    allowed_str = {
-        "nickname", "sex", "unit", "goal", "equipment",
-        "coach_persona", "ollama_url", "ollama_model",
+    allowed_enums: dict[str, set[str]] = {
+        "sex": {"male", "female"},
+        "unit": {"kg", "lbs"},
+        "goal": {"cut", "maintain", "bulk"},
+        "equipment": {"bodyweight", "dumbbells", "full_gym"},
+        "coach_persona": set(COACH_PERSONAS),
     }
+    allowed_str = {"nickname", "ollama_url", "ollama_model", *allowed_enums}
     allowed_int = {
         "age", "workouts_per_week", "calorie_target", "protein_target",
         "carbs_target", "fat_target", "step_target", "water_target_ml", "port",
@@ -580,19 +648,16 @@ def update_profile(
     updates: dict[str, Any] = {}
     for k, v in payload.items():
         if k in allowed_str and v is not None:
-            if k == "coach_persona" and v not in COACH_PERSONAS:
-                raise ValidationError("Invalid coach_persona.")
-            updates[k] = str(v).strip()
+            val_s = str(v).strip()
+            if k in allowed_enums and val_s not in allowed_enums[k]:
+                raise ValidationError(f"Invalid {k}: '{val_s}'.")
+            if k == "ollama_url" and not (val_s.startswith("http://") or val_s.startswith("https://")):
+                raise ValidationError("ollama_url must start with http:// or https://.")
+            updates[k] = val_s
         elif k in allowed_int and v is not None:
-            val = int(v)
-            if val <= 0:
-                raise ValidationError(f"{k} must be positive.")
-            updates[k] = val
+            updates[k] = _to_int(v, k, min_value=1)
         elif k in allowed_float and v is not None:
-            val_f = float(v)
-            if val_f <= 0:
-                raise ValidationError(f"{k} must be positive.")
-            updates[k] = val_f
+            updates[k] = _to_float(v, k, min_value=1.0)
 
     if updates:
         updates["updated_at"] = now_iso()
@@ -615,13 +680,9 @@ def update_steps(
     daily = _ensure_daily_log(conn, day, split_days)
 
     if "steps" in payload and payload["steps"] is not None:
-        new_steps = int(payload["steps"])
-        if new_steps < 0:
-            raise ValidationError("Steps cannot be negative.")
+        new_steps = _to_int(payload["steps"], "steps", min_value=0)
     elif "delta" in payload and payload["delta"] is not None:
-        delta = int(payload["delta"])
-        if delta < 0:
-            raise ValidationError("Step delta cannot be negative.")
+        delta = _to_int(payload["delta"], "delta", min_value=0)
         new_steps = daily["steps"] + delta
     else:
         raise ValidationError("Provide 'delta' or 'steps'.")
@@ -644,13 +705,9 @@ def update_water(
     daily = _ensure_daily_log(conn, day, split_days)
 
     if "water_ml" in payload and payload["water_ml"] is not None:
-        new_water = int(payload["water_ml"])
-        if new_water < 0:
-            raise ValidationError("Water cannot be negative.")
+        new_water = _to_int(payload["water_ml"], "water_ml", min_value=0)
     elif "delta_ml" in payload and payload["delta_ml"] is not None:
-        delta = int(payload["delta_ml"])
-        if delta < 0:
-            raise ValidationError("Water delta cannot be negative.")
+        delta = _to_int(payload["delta_ml"], "delta_ml", min_value=0)
         new_water = daily["water_ml"] + delta
     else:
         raise ValidationError("Provide 'delta_ml' or 'water_ml'.")
@@ -715,19 +772,22 @@ def advance_split(
     split_days = _get_split_days(conn)
     if not split_days:
         raise ValidationError("No workout split configured.")
+    daily = _ensure_daily_log(conn, day, split_days)
     prog = conn.execute(
         "SELECT rotation_index FROM athlete_progress WHERE id = 1"
     ).fetchone()
-    next_rot = (int(prog["rotation_index"]) + 1) % len(split_days)
-    conn.execute(
-        "UPDATE athlete_progress SET rotation_index = ? WHERE id = 1",
-        (next_rot,),
-    )
+    if daily["rotation_advanced"]:
+        next_rot = int(prog["rotation_index"]) % len(split_days)
+    else:
+        next_rot = (int(prog["rotation_index"]) + 1) % len(split_days)
+        conn.execute(
+            "UPDATE athlete_progress SET rotation_index = ? WHERE id = 1",
+            (next_rot,),
+        )
     next_day = split_days[next_rot]
-    _ensure_daily_log(conn, day, split_days)
     conn.execute(
         "UPDATE daily_logs SET active_split_day_id = ?, is_rest_day = 0, "
-        "workout_completed = 0, updated_at = ? WHERE date = ?",
+        "workout_completed = 0, rotation_advanced = 0, updated_at = ? WHERE date = ?",
         (next_day["id"], now_iso(), day),
     )
     conn.execute(
@@ -748,8 +808,8 @@ def add_exercise_to_day(
     if not name:
         raise ValidationError("Exercise name is required.")
     muscle = normalize_muscle(str(payload.get("muscle", "core")))
-    sets_count = max(1, min(8, int(payload.get("sets", 3))))
-    reps = str(payload.get("reps", "10"))[:24]
+    sets_count = _to_int(payload.get("sets", 3), "sets", min_value=1, max_value=8)
+    reps = str(payload.get("reps", "10")).strip()[:24] or "10"
     split_days = _get_split_days(conn)
     daily = _ensure_daily_log(conn, day, split_days)
 
@@ -785,6 +845,8 @@ def patch_exercise(
     payload: dict[str, Any],
     ollama_client: OllamaClient,
 ) -> dict[str, Any]:
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     row = conn.execute(
         "SELECT * FROM session_exercises WHERE id = ?", (exercise_id,)
     ).fetchone()
@@ -796,33 +858,33 @@ def patch_exercise(
     set_reps = list(json.loads(row["set_reps_json"]))
     before_done = sum(1 for x in sets_completed if x)
 
+    updated_completed = False
+    updated_weights = False
+    updated_reps = False
+
     if "complete_all" in payload and payload["complete_all"] is not None:
         flag = bool(payload["complete_all"])
         sets_completed = [flag] * len(sets_completed)
+        updated_completed = True
     elif "set_index" in payload and payload["set_index"] is not None:
-        idx = int(payload["set_index"])
-        if idx < 0 or idx >= len(sets_completed):
-            raise ValidationError("Invalid set_index.")
+        idx = _to_int(payload["set_index"], "set_index", min_value=0, max_value=len(sets_completed) - 1)
         if "completed" in payload and payload["completed"] is not None:
             sets_completed[idx] = bool(payload["completed"])
+            updated_completed = True
         if "weight" in payload:
             w = payload["weight"]
             if w is not None and w != "":
-                wf = float(w)
-                if wf < 0:
-                    raise ValidationError("Weight cannot be negative.")
-                set_weights[idx] = round(wf, 2)
+                set_weights[idx] = round(_to_float(w, "weight", min_value=0.0, max_value=2000.0), 2)
             else:
                 set_weights[idx] = None
+            updated_weights = True
         if "reps" in payload:
             rp = payload["reps"]
             if rp is not None and rp != "":
-                ri = int(rp)
-                if ri < 0:
-                    raise ValidationError("Reps cannot be negative.")
-                set_reps[idx] = ri
+                set_reps[idx] = _to_int(rp, "reps", min_value=0, max_value=1000)
             else:
                 set_reps[idx] = None
+            updated_reps = True
     else:
         raise ValidationError("Provide 'set_index' or 'complete_all'.")
 
@@ -832,16 +894,23 @@ def patch_exercise(
         _add_muscle_xp(conn, row["muscle"], delta_sets * 15, row["date"])
         _add_athlete_xp(conn, delta_sets * 10)
 
-    conn.execute(
-        "UPDATE session_exercises SET sets_completed_json = ?, set_weights_json = ?, "
-        "set_reps_json = ? WHERE id = ?",
-        (
-            json.dumps(sets_completed),
-            json.dumps(set_weights),
-            json.dumps(set_reps),
-            exercise_id,
-        ),
-    )
+    cols: list[str] = []
+    vals: list[Any] = []
+    if updated_completed:
+        cols.append("sets_completed_json = ?")
+        vals.append(json.dumps(sets_completed))
+    if updated_weights:
+        cols.append("set_weights_json = ?")
+        vals.append(json.dumps(set_weights))
+    if updated_reps:
+        cols.append("set_reps_json = ?")
+        vals.append(json.dumps(set_reps))
+    if cols:
+        vals.append(exercise_id)
+        conn.execute(
+            f"UPDATE session_exercises SET {', '.join(cols)} WHERE id = ?",
+            vals,
+        )
     return get_state(conn, row["date"], ollama_client, check_ollama=False)
 
 
@@ -864,18 +933,17 @@ def update_splits(
     ollama_client: OllamaClient,
     target_date: str | None = None,
 ) -> dict[str, Any]:
-    if not split_days or len(split_days) > 7:
-        raise ValidationError("Provide between 1 and 7 split days.")
     saved = _replace_split_days(conn, split_days)
     day = _validate_date(target_date)
     if saved:
         conn.execute(
             "UPDATE athlete_progress SET rotation_index = 0 WHERE id = 1"
         )
+        _ensure_daily_log(conn, day, saved)
         conn.execute(
-            "UPDATE daily_logs SET active_split_day_id = ?, workout_completed = 0 "
-            "WHERE date = ?",
-            (saved[0]["id"], day),
+            "UPDATE daily_logs SET active_split_day_id = ?, workout_completed = 0, "
+            "rotation_advanced = 0, updated_at = ? WHERE date = ?",
+            (saved[0]["id"], now_iso(), day),
         )
         conn.execute(
             "DELETE FROM session_exercises WHERE date = ? AND is_bonus = 0", (day,)
@@ -884,15 +952,19 @@ def update_splits(
     return get_state(conn, day, ollama_client, check_ollama=False)
 
 
+def get_split_generation_profile(conn: sqlite3.Connection) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM profile WHERE id = 1").fetchone()
+    if row is None:
+        raise NotFoundError("Complete onboarding first.")
+    return dict(row)
+
+
 def generate_and_save_split(
     conn: sqlite3.Connection,
     ollama_client: OllamaClient,
     target_date: str | None = None,
 ) -> dict[str, Any]:
-    row = conn.execute("SELECT * FROM profile WHERE id = 1").fetchone()
-    if row is None:
-        raise NotFoundError("Complete onboarding first.")
-    profile = dict(row)
+    profile = get_split_generation_profile(conn)
     if profile["ollama_model"]:
         split_days = ollama_client.generate_split(
             profile["ollama_url"], profile["ollama_model"], profile
@@ -914,15 +986,10 @@ def add_meal(
     name = str(payload.get("name", "")).strip()
     if not name:
         raise ValidationError("Meal name is required.")
-    try:
-        calories = int(round(float(payload.get("calories", -1))))
-    except (TypeError, ValueError) as exc:
-        raise ValidationError("Calories must be a number.") from exc
-    if calories < 0:
-        raise ValidationError("Calories cannot be negative.")
-    protein = max(0.0, float(payload.get("protein_g", 0) or 0))
-    carbs = max(0.0, float(payload.get("carbs_g", 0) or 0))
-    fat = max(0.0, float(payload.get("fat_g", 0) or 0))
+    calories = _to_int(payload.get("calories"), "calories", min_value=0, max_value=20000)
+    protein = _to_float(payload.get("protein_g") if payload.get("protein_g") not in (None, "") else 0, "protein_g", min_value=0.0, max_value=1000.0)
+    carbs = _to_float(payload.get("carbs_g") if payload.get("carbs_g") not in (None, "") else 0, "carbs_g", min_value=0.0, max_value=2000.0)
+    fat = _to_float(payload.get("fat_g") if payload.get("fat_g") not in (None, "") else 0, "fat_g", min_value=0.0, max_value=1000.0)
     source = "ai" if payload.get("source") == "ai" else "manual"
     raw_input = str(payload.get("raw_input", "")).strip()[:240]
 
@@ -947,7 +1014,7 @@ def delete_meal(
     return get_state(conn, day, ollama_client, check_ollama=False)
 
 
-def generate_smart_reco(
+def prepare_reco_context(
     conn: sqlite3.Connection,
     target_date: str | None,
     ollama_client: OllamaClient,
@@ -957,13 +1024,17 @@ def generate_smart_reco(
     if not state["onboarded"]:
         raise ValidationError("Complete onboarding first.")
     profile = state["profile"]
-    persona = profile["coach_persona"]
     totals = state["nutrition_totals"]
     remaining_cal = profile["calorie_target"] - totals["calories"]
     remaining_protein = round(profile["protein_target"] - totals["protein_g"], 1)
-
-    if profile["ollama_model"]:
-        context = {
+    return {
+        "day": day,
+        "state": state,
+        "profile": profile,
+        "persona": profile["coach_persona"],
+        "remaining_cal": remaining_cal,
+        "remaining_protein": remaining_protein,
+        "context": {
             "goal": profile["goal"],
             "calories_consumed": totals["calories"],
             "calories_remaining": remaining_cal,
@@ -975,13 +1046,17 @@ def generate_smart_reco(
             "is_rest_day": state["daily_log"]["is_rest_day"],
             "workout_completed": state["daily_log"]["workout_completed"],
             "split_day": state["active_split_day"]["name"] if state["active_split_day"] else "Rest",
-        }
-        reco = ollama_client.generate_reco(
-            profile["ollama_url"], profile["ollama_model"], context, persona
-        )
-    else:
-        reco = _deterministic_fallback_reco(state, remaining_cal, remaining_protein)
+        },
+    }
 
+
+def save_reco_result(
+    conn: sqlite3.Connection,
+    day: str,
+    persona: str,
+    reco: dict[str, str],
+    ollama_client: OllamaClient,
+) -> dict[str, Any]:
     ts = now_iso()
     conn.execute(
         "INSERT INTO reco_cache (date, persona, summary, tip_type, payload_json, updated_at) "
@@ -991,6 +1066,24 @@ def generate_smart_reco(
         (day, persona, reco["summary"], reco["tip_type"], "{}", ts),
     )
     return get_state(conn, day, ollama_client, check_ollama=False)
+
+
+def generate_smart_reco(
+    conn: sqlite3.Connection,
+    target_date: str | None,
+    ollama_client: OllamaClient,
+) -> dict[str, Any]:
+    prep = prepare_reco_context(conn, target_date, ollama_client)
+    profile = prep["profile"]
+    if profile["ollama_model"]:
+        reco = ollama_client.generate_reco(
+            profile["ollama_url"], profile["ollama_model"], prep["context"], prep["persona"]
+        )
+    else:
+        reco = _deterministic_fallback_reco(
+            prep["state"], prep["remaining_cal"], prep["remaining_protein"]
+        )
+    return save_reco_result(conn, prep["day"], prep["persona"], reco, ollama_client)
 
 
 def _deterministic_fallback_reco(

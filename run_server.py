@@ -25,7 +25,7 @@ def _ensure_safe_stdio() -> None:
     if sys.stdout is None or sys.stderr is None:
         log_dir = PROJECT_ROOT / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
-        log_file = open(log_dir / "server.log", "a", encoding="utf-8")
+        log_file = open(log_dir / "server.log", "a", encoding="utf-8", buffering=1)
         if sys.stdout is None:
             sys.stdout = log_file
         if sys.stderr is None:

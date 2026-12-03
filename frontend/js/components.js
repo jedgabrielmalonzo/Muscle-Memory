@@ -254,7 +254,7 @@ export function renderTodayHud(state, ui) {
             ui.showWeightForm
               ? `<form id="weight-form" class="btn-row" style="margin-top:10px;">
                   <input class="input" type="number" step="0.1" name="weight" value="${p.unit === 'lbs' ? (p.weight_kg * 2.20462).toFixed(1) : p.weight_kg}" style="width:110px" required />
-                  <span class="sub-number">${p.unit}</span>
+                  <span class="sub-number">${escapeHtml(p.unit)}</span>
                   <button type="submit" class="btn btn-sm btn-primary">Save</button>
                 </form>`
               : ''
@@ -363,7 +363,7 @@ export function renderTodayHud(state, ui) {
                                     <button class="set-toggle" data-action="toggle-set" data-id="${ex.id}" data-set="${idx}" data-done="${done ? '0' : '1'}">
                                       ${done ? '✓' : idx + 1}
                                     </button>
-                                    <input class="mini-input" type="number" step="0.5" min="0" placeholder="${p.unit}" value="${w}" data-action="set-metric" data-field="weight" data-id="${ex.id}" data-set="${idx}" aria-label="Weight set ${idx + 1}" />
+                                    <input class="mini-input" type="number" step="0.5" min="0" placeholder="${escapeHtml(p.unit)}" value="${w}" data-action="set-metric" data-field="weight" data-id="${ex.id}" data-set="${idx}" aria-label="Weight set ${idx + 1}" />
                                     <input class="mini-input" type="number" min="0" placeholder="${escapeHtml(ex.target_reps)}" value="${r}" data-action="set-metric" data-field="reps" data-id="${ex.id}" data-set="${idx}" aria-label="Reps set ${idx + 1}" />
                                   </div>
                                 `;
@@ -627,7 +627,10 @@ export function renderHistoryView(state, ui) {
 
 export function renderSettingsView(state, ui) {
   const p = state.profile;
-  const models = state.ollama?.models || [];
+  const models = [...(state.ollama?.models || [])];
+  if (p.ollama_model && !models.includes(p.ollama_model)) {
+    models.unshift(p.ollama_model);
+  }
   const startup = ui.startupStatus || { enabled: false, supported: true };
 
   return `
