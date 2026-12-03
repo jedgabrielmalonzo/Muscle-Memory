@@ -2,20 +2,10 @@
 
 from __future__ import annotations
 
-import argparse
 import os
-import subprocess
 import sys
-import threading
-import time
-import webbrowser
+import traceback
 from pathlib import Path
-
-import httpx
-from werkzeug.serving import make_server
-
-from app.server import create_app
-from app.startup_win import find_app_browser
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -30,6 +20,21 @@ def _ensure_safe_stdio() -> None:
             sys.stdout = log_file
         if sys.stderr is None:
             sys.stderr = log_file
+
+
+_ensure_safe_stdio()
+
+import argparse  # noqa: E402
+import subprocess  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+import webbrowser  # noqa: E402
+
+import httpx  # noqa: E402
+from werkzeug.serving import make_server  # noqa: E402
+
+from app.server import create_app  # noqa: E402
+from app.startup_win import find_app_browser  # noqa: E402
 
 
 def is_server_running(url: str) -> bool:
@@ -49,7 +54,6 @@ def open_app_window(url: str) -> None:
 
 
 def main() -> int:
-    _ensure_safe_stdio()
     parser = argparse.ArgumentParser(description="Run Muscle Memory local server.")
     parser.add_argument("--port", type=int, default=int(os.environ.get("MUSCLE_MEMORY_PORT", 8765)))
     parser.add_argument("--open", action="store_true", help="Open app window once server is ready.")
@@ -66,7 +70,7 @@ def main() -> int:
 
     if args.open:
         def _open_when_ready() -> None:
-            for _ in range(30):
+            for _ in range(40):
                 if is_server_running(url):
                     open_app_window(url)
                     return
@@ -83,4 +87,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Exception:
+        traceback.print_exc()
+        raise

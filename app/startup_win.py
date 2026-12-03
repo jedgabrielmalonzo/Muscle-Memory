@@ -79,13 +79,16 @@ def set_startup_enabled(enabled: bool, project_root: Path) -> dict[str, Any]:
 
 def find_app_browser() -> str | None:
     """Locate Microsoft Edge or Google Chrome executable for --app window mode."""
+    local_app = os.environ.get("LOCALAPPDATA", "")
     candidates = [
         shutil.which("msedge"),
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        str(Path(local_app) / "Microsoft" / "Edge" / "Application" / "msedge.exe") if local_app else None,
         shutil.which("chrome"),
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        str(Path(local_app) / "Google" / "Chrome" / "Application" / "chrome.exe") if local_app else None,
     ]
     for candidate in candidates:
         if candidate and Path(candidate).exists():
